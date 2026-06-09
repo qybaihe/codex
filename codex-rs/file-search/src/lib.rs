@@ -342,6 +342,70 @@ fn create_pattern(pattern: &str) -> Pattern {
     )
 }
 
+#[derive(Debug, Clone)]
+struct PathQueryFilter {
+    prefix: String,
+    exact_path: Option<String>,
+}
+
+impl PathQueryFilter {
+    fn from_query(query: &str, search_directories: &[PathBuf]) -> Option<Self> {
+        let normalized_query = normalize_query_path(query);
+        if normalized_query.is_empty() {
+            return None;
+        }
+
+        if search_directories
+            .iter()
+            .any(|root| root.join(&normalized_query).is_dir())
+        {
+            return Some(Self {
+                prefix: ensure_trailing_slash(&normalized_query),
+                exact_path: Some(strip_trailing_slashes(&normalized_query).to_string()),
+            });
+        }
+
+        let query_has_separator = query.contains('/') || query.contains('\\');
+        if !query_has_separator {
+            return None;
+        }
+
+        let (prefix, _) = normalized_query.rsplit_once('/')?;
+        if prefix.is_empty() {
+            return None;
+        }
+
+        Some(Self {
+            prefix: ensure_trailing_slash(prefix),
+            exact_path: None,
+        })
+    }
+
+    fn matches(&self, relative_path: &str) -> bool {
+        let normalized_path = normalize_query_path(relative_path);
+        self.exact_path
+            .as_deref()
+            .is_some_and(|exact_path| normalized_path == exact_path)
+            || normalized_path.starts_with(&self.prefix)
+    }
+}
+
+fn normalize_query_path(path: &str) -> String {
+    let mut normalized = path.replace('\\', "/");
+    while normalized.starts_with("./") {
+        normalized = normalized[2..].to_string();
+    }
+    strip_trailing_slashes(&normalized).to_string()
+}
+
+fn strip_trailing_slashes(path: &str) -> &str {
+    path.trim_end_matches('/')
+}
+
+fn ensure_trailing_slash(path: &str) -> String {
+    format!("{}/", strip_trailing_slashes(path))
+}
+
 struct SessionInner {
     search_directories: Vec<PathBuf>,
     limit: usize,
@@ -492,6 +556,7 @@ fn matcher_worker(
     let shutdown_requested = || inner.shutdown.load(Ordering::Relaxed);
 
     let mut last_query = String::new();
+    let mut last_matcher_query = String::new();
     let mut next_notify = never();
     let mut will_notify = false;
     let mut walk_complete = false;
@@ -504,15 +569,17 @@ fn matcher_worker(
                 };
                 match signal {
                     WorkSignal::QueryUpdated(query) => {
-                        let append = query.starts_with(&last_query);
+                        let matcher_query = normalize_query_path(&query);
+                        let append = matcher_query.starts_with(&last_matcher_query);
                         nucleo.pattern.reparse(
                             0,
-                            &query,
+                            &matcher_query,
                             CaseMatching::Ignore,
                             Normalization::Smart,
                             append,
                         );
                         last_query = query;
+                        last_matcher_query = matcher_query;
                         will_notify = true;
                         next_notify = after(Duration::from_millis(0));
                     }
@@ -539,16 +606,22 @@ fn matcher_worker(
                 let status = nucleo.tick(TICK_TIMEOUT_MS);
                 if status.changed {
                     let snapshot = nucleo.snapshot();
-                    let limit = inner.limit.min(snapshot.matched_item_count() as usize);
                     let pattern = snapshot.pattern().column_pattern(0);
-                    let matches: Vec<_> = snapshot
-                        .matches()
-                        .iter()
-                        .take(limit)
-                        .filter_map(|match_| {
+                    let path_filter =
+                        PathQueryFilter::from_query(&last_query, &inner.search_directories);
+                    let mut total_match_count = 0;
+                    let mut matches = Vec::new();
+                    for match_ in snapshot.matches().iter() {
+                        let Some(file_match) = (|| {
                             let item = snapshot.get_item(match_.idx)?;
                             let full_path = item.data.as_ref();
                             let (root_idx, relative_path) = get_file_path(Path::new(full_path), &inner.search_directories)?;
+                            if path_filter
+                                .as_ref()
+                                .is_some_and(|filter| !filter.matches(relative_path))
+                            {
+                                return None;
+                            }
                             let indices = if let Some(indices_matcher) = indices_matcher.as_mut() {
                                 let mut idx_vec = Vec::<u32>::new();
                                 let haystack = item.matcher_columns[0].slice(..);
@@ -571,13 +644,23 @@ fn matcher_worker(
                                 root: inner.search_directories[root_idx].clone(),
                                 indices,
                             })
-                        })
-                        .collect();
+                        })() else {
+                            continue;
+                        };
+                        total_match_count += 1;
+                        if matches.len() < inner.limit {
+                            matches.push(file_match);
+                        }
+                    }
+
+                    if path_filter.is_none() {
+                        total_match_count = snapshot.matched_item_count() as usize;
+                    }
 
                     let snapshot = FileSearchSnapshot {
                         query: last_query.clone(),
                         matches,
-                        total_match_count: snapshot.matched_item_count() as usize,
+                        total_match_count,
                         scanned_file_count: snapshot.item_count() as usize,
                         walk_complete,
                     };
@@ -1010,6 +1093,81 @@ mod tests {
             m.path == std::path::Path::new("docs").join("guides")
                 && m.match_type == MatchType::Directory
         }));
+    }
+
+    #[test]
+    fn run_limits_path_queries_to_parent_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("docs")).unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("docs/api.md"), "api").unwrap();
+        fs::write(dir.path().join("docs/architecture.md"), "architecture").unwrap();
+        fs::write(dir.path().join("src/api.md"), "api").unwrap();
+
+        let results = run(
+            "docs/a",
+            vec![dir.path().to_path_buf()],
+            FileSearchOptions {
+                limit: NonZero::new(20).unwrap(),
+                exclude: Vec::new(),
+                threads: NonZero::new(2).unwrap(),
+                compute_indices: false,
+                respect_gitignore: true,
+            },
+            /*cancel_flag*/ None,
+        )
+        .expect("run ok");
+
+        let mut paths = results
+            .matches
+            .iter()
+            .map(|m| m.path.clone())
+            .collect::<Vec<_>>();
+        paths.sort();
+
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("docs/api.md"),
+                PathBuf::from("docs/architecture.md"),
+            ]
+        );
+        assert_eq!(results.total_match_count, 2);
+    }
+
+    #[test]
+    fn run_treats_existing_directory_query_as_path_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("docs")).unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("docs/readme.md"), "readme").unwrap();
+        fs::write(dir.path().join("src/docs_api.rs"), "api").unwrap();
+
+        let results = run(
+            "docs",
+            vec![dir.path().to_path_buf()],
+            FileSearchOptions {
+                limit: NonZero::new(20).unwrap(),
+                exclude: Vec::new(),
+                threads: NonZero::new(2).unwrap(),
+                compute_indices: false,
+                respect_gitignore: true,
+            },
+            /*cancel_flag*/ None,
+        )
+        .expect("run ok");
+
+        let mut paths = results
+            .matches
+            .iter()
+            .map(|m| m.path.clone())
+            .collect::<Vec<_>>();
+        paths.sort();
+
+        assert_eq!(
+            paths,
+            vec![PathBuf::from("docs"), PathBuf::from("docs/readme.md")]
+        );
     }
 
     #[test]
